@@ -8,5 +8,6 @@ import { WalletsService } from "./wallets.service";
   imports: [AuthModule, PrismaModule],
   controllers: [WalletsController],
   providers: [WalletsService],
+  exports: [WalletsService],
 })
 export class WalletsModule {}

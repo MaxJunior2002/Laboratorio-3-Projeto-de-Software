@@ -1,30 +1,25 @@
-import {
-  BadRequestException,
-  Injectable,
-  NotFoundException,
-} from "@nestjs/common";
+import { Injectable, NotFoundException } from "@nestjs/common";
 import { PrismaService } from "../prisma/prisma.service";
 import { EmailService } from "../notifications/email.service";
+import { WalletsService } from "../wallets/wallets.service";
 import { CreateTransferDto } from "./dto/create-transfer.dto";
 
 @Injectable()
 export class ProfessorsService {
   constructor(
     private readonly prisma: PrismaService,
+    private readonly walletsService: WalletsService,
     private readonly emailService: EmailService,
   ) {}
 
   async transferCoins(professorUserId: string, dto: CreateTransferDto) {
     const reason = dto.reason.trim();
-    const [professor, professorWallet, student] = await Promise.all([
+    const [professor, professorWalletId, student] = await Promise.all([
       this.prisma.professor.findUnique({
         where: { userId: professorUserId },
         select: { institutionId: true },
       }),
-      this.prisma.wallet.findUnique({
-        where: { userId: professorUserId },
-        select: { id: true },
-      }),
+      this.walletsService.findIdByUserId(professorUserId),
       this.prisma.student.findUnique({
         where: { id: dto.studentId },
         select: {
@@ -37,7 +32,7 @@ export class ProfessorsService {
         },
       }),
     ]);
-    if (!professor || !professorWallet) {
+    if (!professor || !professorWalletId) {
       throw new NotFoundException("Carteira do professor não encontrada.");
     }
     const studentWalletId = student?.user.wallet?.id;
@@ -52,41 +47,13 @@ export class ProfessorsService {
 
     const notificationIds = await this.prisma.$transaction(
       async (transaction) => {
-        const debit = await transaction.wallet.updateMany({
-          where: {
-            id: professorWallet.id,
-            balance: { gte: dto.amount },
-          },
-          data: { balance: { decrement: dto.amount } },
-        });
-        if (debit.count !== 1) {
-          throw new BadRequestException(
-            "Saldo insuficiente para realizar o envio.",
-          );
-        }
-
-        await transaction.wallet.update({
-          where: { id: studentWalletId },
-          data: { balance: { increment: dto.amount } },
-        });
-        await transaction.transaction.create({
-          data: {
-            type: "TRANSFER_SENT",
-            amount: dto.amount,
-            reason,
-            walletId: professorWallet.id,
-            relatedWalletId: studentWalletId,
-          },
-        });
-        await transaction.transaction.create({
-          data: {
-            type: "TRANSFER_RECEIVED",
-            amount: dto.amount,
-            reason,
-            walletId: studentWalletId,
-            relatedWalletId: professorWallet.id,
-          },
-        });
+        await this.walletsService.transfer(
+          transaction,
+          professorWalletId,
+          studentWalletId,
+          dto.amount,
+          reason,
+        );
         return this.emailService.enqueue(transaction, [
           {
             recipient: student.user.email,

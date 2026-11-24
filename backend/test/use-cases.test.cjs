@@ -4,6 +4,7 @@ const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const { BadRequestException, ConflictException } = require("@nestjs/common");
 const { AuthService } = require("../dist/src/auth/auth.service");
+const { WalletsService } = require("../dist/src/wallets/wallets.service");
 const {
   ProfessorsService,
 } = require("../dist/src/professors/professors.service");
@@ -57,12 +58,12 @@ function transferDependencies(balance) {
       lastError: null,
     }),
   };
-  return { calls, prisma, emailService };
+  return { calls, prisma, emailService, wallets: new WalletsService(prisma) };
 }
 
 test("não envia moedas quando o professor não tem saldo suficiente", async () => {
-  const { calls, prisma, emailService } = transferDependencies(10);
-  const service = new ProfessorsService(prisma, emailService);
+  const { calls, prisma, wallets, emailService } = transferDependencies(10);
+  const service = new ProfessorsService(prisma, wallets, emailService);
 
   await assert.rejects(
     service.transferCoins("professor-user", {
@@ -79,8 +80,8 @@ test("não envia moedas quando o professor não tem saldo suficiente", async () 
 });
 
 test("transfere moedas, registra os dois extratos e enfileira a notificação", async () => {
-  const { calls, prisma, emailService } = transferDependencies(100);
-  const service = new ProfessorsService(prisma, emailService);
+  const { calls, prisma, wallets, emailService } = transferDependencies(100);
+  const service = new ProfessorsService(prisma, wallets, emailService);
 
   const result = await service.transferCoins("professor-user", {
     studentId: "student-1",
@@ -90,9 +91,9 @@ test("transfere moedas, registra os dois extratos e enfileira a notificação", 
 
   assert.deepEqual(
     calls.map(([type]) => type),
-    ["debit", "credit", "transaction", "transaction", "emails"],
+    ["debit", "transaction", "credit", "transaction", "emails"],
   );
-  assert.equal(calls[2][1].type, "TRANSFER_SENT");
+  assert.equal(calls[1][1].type, "TRANSFER_SENT");
   assert.equal(calls[3][1].type, "TRANSFER_RECEIVED");
   assert.equal(calls[4][1][0].recipient, "student@example.test");
   assert.equal(result.notification.status, "pending");
@@ -173,7 +174,11 @@ test("não desconta saldo nem cria resgate sem moedas suficientes", async () => 
         },
       }),
   };
-  const service = new RedemptionsService(prisma, {});
+  const service = new RedemptionsService(
+    prisma,
+    new WalletsService(prisma),
+    {},
+  );
 
   await assert.rejects(
     service.redeem("student-user", { advantageId: "advantage-1" }),
@@ -200,7 +205,11 @@ test("consome cupom válido uma única vez", async () => {
       },
     },
   };
-  const service = new RedemptionsService(prisma, {});
+  const service = new RedemptionsService(
+    prisma,
+    new WalletsService(prisma),
+    {},
+  );
 
   const result = await service.verify("partner-user", "REDEMPTION-CODE");
   assert.equal(result.valid, true);
@@ -209,4 +218,35 @@ test("consome cupom válido uma única vez", async () => {
     service.verify("partner-user", "REDEMPTION-CODE"),
     (error) => error instanceof ConflictException,
   );
+});
+
+test("resgate e envio usam a mesma regra de débito da carteira", async () => {
+  const debits = [];
+  const transaction = {
+    wallet: {
+      updateMany: async (args) => {
+        debits.push(args.where);
+        return { count: 0 };
+      },
+    },
+  };
+  const wallets = new WalletsService({});
+
+  await assert.rejects(
+    wallets.transfer(transaction, "from", "to", 30, "Motivo"),
+    { message: "Saldo insuficiente para realizar o envio." },
+  );
+  await assert.rejects(
+    wallets.redeem(
+      transaction,
+      "from",
+      { id: "a1", description: "Desconto", costInCoins: 50 },
+      "CODE",
+    ),
+    { message: "Saldo insuficiente para resgatar a vantagem." },
+  );
+  assert.deepEqual(debits, [
+    { id: "from", balance: { gte: 30 } },
+    { id: "from", balance: { gte: 50 } },
+  ]);
 });
