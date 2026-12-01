@@ -1,5 +1,4 @@
 import {
-  BadRequestException,
   ConflictException,
   Injectable,
   NotFoundException,
@@ -7,21 +6,20 @@ import {
 import { randomBytes } from "node:crypto";
 import { EmailService } from "../notifications/email.service";
 import { PrismaService } from "../prisma/prisma.service";
+import { WalletsService } from "../wallets/wallets.service";
 import { CreateRedemptionDto } from "./dto/create-redemption.dto";
 
 @Injectable()
 export class RedemptionsService {
   constructor(
     private readonly prisma: PrismaService,
+    private readonly walletsService: WalletsService,
     private readonly emailService: EmailService,
   ) {}
 
   async redeem(studentUserId: string, dto: CreateRedemptionDto) {
-    const [wallet, advantage] = await Promise.all([
-      this.prisma.wallet.findUnique({
-        where: { userId: studentUserId },
-        select: { id: true },
-      }),
+    const [walletId, advantage] = await Promise.all([
+      this.walletsService.findIdByUserId(studentUserId),
       this.prisma.advantage.findUnique({
         where: { id: dto.advantageId },
         include: {
@@ -32,7 +30,7 @@ export class RedemptionsService {
       }),
     ]);
 
-    if (!wallet) {
+    if (!walletId) {
       throw new NotFoundException("Carteira do aluno não encontrada.");
     }
     if (!advantage || !advantage.active) {
@@ -42,26 +40,12 @@ export class RedemptionsService {
     const code = randomBytes(16).toString("hex").toUpperCase();
     const notificationIds = await this.prisma.$transaction(
       async (transaction) => {
-        const debit = await transaction.wallet.updateMany({
-          where: { id: wallet.id, balance: { gte: advantage.costInCoins } },
-          data: { balance: { decrement: advantage.costInCoins } },
-        });
-        if (debit.count !== 1) {
-          throw new BadRequestException(
-            "Saldo insuficiente para resgatar a vantagem.",
-          );
-        }
-
-        await transaction.transaction.create({
-          data: {
-            type: "REDEMPTION",
-            amount: advantage.costInCoins,
-            reason: advantage.description,
-            redemptionCode: code,
-            walletId: wallet.id,
-            advantageId: advantage.id,
-          },
-        });
+        await this.walletsService.redeem(
+          transaction,
+          walletId,
+          advantage,
+          code,
+        );
         return this.emailService.enqueue(transaction, [
           {
             recipient: (
